@@ -1,10 +1,16 @@
 {
   "manifest_version": 3,
   "name": "Hybrid Phishing Guard",
-  "version": "1.0.0",
-  "permissions": ["webNavigation", "notifications"],
+  "version": "1.1.0",
+  "permissions": ["webNavigation", "tabs", "notifications"],
   "host_permissions": ["http://127.0.0.1:8001/*"],
   "background": {
     "service_worker": "background.js"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["blocked.html"],
+      "matches": ["<all_urls>"]
+    }
+  ]
 }

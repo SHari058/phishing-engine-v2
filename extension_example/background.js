@@ -16,12 +16,15 @@ async function checkUrlBeforeNavigation(url) {
 
 chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   if (details.frameId !== 0 || !details.url.startsWith("http")) return;
+
   const result = await checkUrlBeforeNavigation(details.url);
-  if (result.verdict === "malicious" || result.verdict === "suspicious") {
-    chrome.notifications.create({
-      type: "basic",
-      title: `Phishing Guard: ${result.verdict.toUpperCase()} (${result.risk_score}/100)`,
-      message: result.recommended_action || "Potentially unsafe URL detected.",
-    });
+  if (result.verdict === "malicious") {
+    const blockedUrl =
+      chrome.runtime.getURL("blocked.html") +
+      `?url=${encodeURIComponent(details.url)}` +
+      `&verdict=${encodeURIComponent(result.verdict)}` +
+      `&score=${encodeURIComponent(result.risk_score ?? 100)}`;
+
+    chrome.tabs.update(details.tabId, { url: blockedUrl });
   }
 });
