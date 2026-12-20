@@ -10,10 +10,10 @@ A real-time phishing URL detection backend built with **FastAPI**, **scikit-lear
 
 ## Current Model Metrics (`random_forest_real_v1`)
 Trained on 100,000 unique URLs (`phishing=51,700`, `benign=48,300`):
-- **Precision:** `0.8586`
-- **Recall:** `0.7496`
-- **F1 Score:** `0.8004`
-- **False Positive Rate:** `0.1321`
+- **Precision:** `0.9541`
+- **Recall:** `0.9369`
+- **F1 Score:** `0.9454`
+- **False Positive Rate:** `0.0482`
 
 ## Setup & Usage
 
