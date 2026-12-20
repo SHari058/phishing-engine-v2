@@ -18,6 +18,19 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   if (details.frameId !== 0 || !details.url.startsWith("http")) return;
 
   const result = await checkUrlBeforeNavigation(details.url);
+
+  // Store the latest scan for the toolbar popup
+  chrome.storage.local.set({
+    lastScan: {
+      url: details.url,
+      verdict: result.verdict || "unknown",
+      risk_score: result.risk_score ?? 0,
+      confidence: result.confidence ?? null,
+      detections: Array.isArray(result.detections) ? result.detections.slice(0, 3) : [],
+      timestamp: new Date().toLocaleTimeString(),
+    },
+  });
+
   if (result.verdict === "malicious") {
     const blockedUrl =
       chrome.runtime.getURL("blocked.html") +

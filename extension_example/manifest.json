@@ -1,15 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Hybrid Phishing Guard",
-  "version": "1.1.0",
-  "permissions": ["webNavigation", "tabs", "notifications"],
+  "version": "1.2.0",
+  "permissions": ["webNavigation", "tabs", "notifications", "storage"],
   "host_permissions": ["http://127.0.0.1:8001/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Hybrid Phishing Guard"
+  },
   "background": {
     "service_worker": "background.js"
   },
   "web_accessible_resources": [
     {
-      "resources": ["blocked.html"],
+      "resources": ["blocked.html", "blocked.js"],
       "matches": ["<all_urls>"]
     }
   ]

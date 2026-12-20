@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Hybrid Phishing Guard</title>
+  <style>
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #141414;
+      color: #f5f5f5;
+    }
+    h1 {
+      font-size: 16px;
+      margin: 0 0 12px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      background: #333;
+      color: #ddd;
+    }
+    .badge.malicious { background: #e53935; color: #fff; }
+    .badge.suspicious { background: #fb8c00; color: #fff; }
+    .badge.safe, .badge.benign { background: #2e7d32; color: #fff; }
+    .box {
+      background: #1f1f1f;
+      border: 1px solid #2e2e2e;
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 12px;
+    }
+    .url {
+      font-family: monospace;
+      word-break: break-all;
+      color: #cfcfcf;
+      margin-bottom: 8px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 4px;
+      color: #b0b0b0;
+    }
+    ul {
+      margin: 8px 0 0 0;
+      padding-left: 16px;
+      color: #d0d0d0;
+    }
+    li { margin-bottom: 4px; }
+    .empty { color: #888; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Phishing Guard</span>
+    <span id="verdictBadge" class="badge">Idle</span>
+  </h1>
+  <div id="content" class="box">
+    <div class="empty">No URLs scanned yet. Browse to any HTTP/HTTPS site to see the latest result.</div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
