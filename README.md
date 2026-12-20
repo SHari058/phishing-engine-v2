@@ -1,4 +1,3 @@
-cat << 'EOF' > README.md
 # Hybrid Phishing Detection Engine v2
 
 A real-time phishing URL detection backend built with **FastAPI**, **scikit-learn / XGBoost**, **heuristic rules**, and **threat-intelligence APIs**, paired with a **Manifest V3 Chrome/Brave extension** that scans URLs before navigation.
