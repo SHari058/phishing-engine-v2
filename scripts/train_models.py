@@ -1,0 +1,94 @@
+import csv
+import os
+import sys
+import joblib
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.model_selection import train_test_split
+from xgboost import XGBClassifier
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from app.ml.features import extract_features
+from app.preprocessing.url_processor import preprocess_url
+
+
+def load_csv_dataset(csv_path: str, max_rows: int = 100_000) -> tuple[list[str], list[int]]:
+    seen: set[str] = set()
+    urls: list[str] = []
+    labels: list[int] = []
+    with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            raw_url = (row.get("url") or row.get("URL") or "").strip()
+            raw_label = str(row.get("label") or row.get("Label") or "").strip().lower()
+            if not raw_url or raw_url in seen:
+                continue
+            if raw_label in {"1", "phishing", "malicious", "bad", "true"}:
+                label = 1
+            elif raw_label in {"0", "legitimate", "benign", "safe", "good", "false"}:
+                label = 0
+            else:
+                continue
+            seen.add(raw_url)
+            urls.append(raw_url)
+            labels.append(label)
+            if len(urls) >= max_rows:
+                break
+    return urls, labels
+
+
+def evaluate(name: str, model, X_test: np.ndarray, y_test: np.ndarray) -> dict:
+    preds = model.predict(X_test)
+    tn, fp, fn, tp = confusion_matrix(y_test, preds, labels=[0, 1]).ravel()
+    fpr = float(fp / (fp + tn)) if (fp + tn) else 0.0
+    metrics = {
+        "precision": round(float(precision_score(y_test, preds, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_test, preds, zero_division=0)), 4),
+        "f1": round(float(f1_score(y_test, preds, zero_division=0)), 4),
+        "false_positive_rate": round(fpr, 4),
+    }
+    print(f"[{name}] {metrics}")
+    return metrics
+
+
+def main() -> None:
+    csv_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join("datasets", "phishing_urls.csv")
+    if not os.path.exists(csv_path):
+        print(f"Dataset not found at {csv_path}. Place a CSV with columns: url,label")
+        sys.exit(1)
+
+    urls, labels = load_csv_dataset(csv_path)
+    print(f"Loaded {len(urls)} unique URLs (phishing={sum(labels)}, benign={len(labels) - sum(labels)})")
+
+    X = np.array([extract_features(preprocess_url(u)) for u in urls], dtype=float)
+    y = np.array(labels, dtype=int)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    rf = RandomForestClassifier(n_estimators=200, n_jobs=-1, random_state=42)
+    rf.fit(X_train, y_train)
+    rf_metrics = evaluate("RandomForest", rf, X_test, y_test)
+
+    xgb = XGBClassifier(
+        n_estimators=200, max_depth=6, learning_rate=0.08, eval_metric="logloss", n_jobs=-1, random_state=42
+    )
+    xgb.fit(X_train, y_train)
+    xgb_metrics = evaluate("XGBoost", xgb, X_test, y_test)
+
+    if xgb_metrics["f1"] >= rf_metrics["f1"]:
+        best_name, best_model, best_metrics = "xgboost_real_v1", xgb, xgb_metrics
+    else:
+        best_name, best_model, best_metrics = "random_forest_real_v1", rf, rf_metrics
+
+    os.makedirs("models", exist_ok=True)
+    out_path = os.path.join("models", "phishing_best_v1.joblib")
+    joblib.dump({"model": best_model, "version": best_name, "metrics": best_metrics}, out_path)
+    print(f"Saved best model ({best_name}) to {out_path}")
+
+
+if __name__ == "__main__":
+    main()
+

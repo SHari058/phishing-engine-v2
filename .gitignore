@@ -1,0 +1,24 @@
+cat << 'EOF' > .gitignore
+# Secrets & environment
+.env
+*.env.local
+
+# Python & venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Datasets & local artifacts
+datasets/*.csv
+!datasets/.gitkeep
+*.db
+*.sqlite3
+*.log
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
+EOF
+models/*.joblib
