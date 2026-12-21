@@ -8,7 +8,7 @@ from app.history import clear_history, get_history, init_db, log_scan
 
 app = FastAPI(title="Hybrid Phishing Detection Engine v2", version="2.0.0")
 
-# Allow Chrome extension and local React dashboard to communicate with the API
+# Allow Chrome extension and local/deployed React dashboard to communicate with the API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,6 +24,7 @@ init_db()
 class ScanRequest(BaseModel):
     url: str
     inspect_page: bool = False
+    user_email: str = "legacy@local"
 
 
 def analyze_url_fallback(url: str) -> Dict[str, Any]:
@@ -78,6 +79,7 @@ def engine_status():
 def scan_url(payload: ScanRequest):
     # Replace analyze_url_fallback with your actual ML engine call if you have one
     result = analyze_url_fallback(payload.url)
+    normalized_email = (payload.user_email or "legacy@local").strip().lower()
 
     log_scan(
         url=payload.url,
@@ -86,6 +88,7 @@ def scan_url(payload: ScanRequest):
         confidence=result.get("confidence"),
         detections=result.get("detections", []),
         source="extension_or_dashboard",
+        user_email=normalized_email,
     )
     return result
 
@@ -94,11 +97,14 @@ def scan_url(payload: ScanRequest):
 def read_scan_history(
     limit: int = Query(100, ge=1, le=500),
     verdict: Optional[str] = None,
+    user_email: str = Query(..., description="Logged-in user email"),
 ):
-    return {"items": get_history(limit=limit, verdict=verdict)}
+    return {"items": get_history(limit=limit, verdict=verdict, user_email=user_email)}
 
 
 @app.delete("/api/v1/history")
-def wipe_scan_history():
-    clear_history()
-    return {"status": "cleared"}
+def wipe_scan_history(
+    user_email: str = Query(..., description="Logged-in user email"),
+):
+    clear_history(user_email=user_email)
+    return {"status": "cleared", "user_email": user_email.strip().lower()}

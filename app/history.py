@@ -1,92 +1,113 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DB_PATH = Path("models/scan_history.db")
+DB_PATH = Path("scan_history.db")
+
+
+def _get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    with _get_conn() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS scans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL,
                 verdict TEXT NOT NULL,
-                risk_score REAL NOT NULL,
+                risk_score INTEGER NOT NULL DEFAULT 0,
                 confidence REAL,
-                detections_json TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'api',
+                detections TEXT DEFAULT '[]',
+                source TEXT DEFAULT 'extension_or_dashboard',
+                user_email TEXT DEFAULT 'legacy@local',
                 created_at TEXT NOT NULL
             )
             """
         )
+        # Safe migration for existing databases that don't have user_email yet
+        try:
+            conn.execute(
+                "ALTER TABLE scans ADD COLUMN user_email TEXT DEFAULT 'legacy@local'"
+            )
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
 
 
 def log_scan(
     url: str,
     verdict: str,
-    risk_score: float,
+    risk_score: int,
     confidence: Optional[float] = None,
     detections: Optional[List[Dict[str, Any]]] = None,
-    source: str = "api",
+    source: str = "extension_or_dashboard",
+    user_email: str = "legacy@local",
 ) -> None:
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
+    normalized_email = (user_email or "legacy@local").strip().lower()
+    with _get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO scans (url, verdict, risk_score, confidence, detections_json, source, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO scans (url, verdict, risk_score, confidence, detections, source, user_email, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 url,
                 verdict,
-                float(risk_score),
+                int(risk_score),
                 confidence,
                 json.dumps(detections or []),
                 source,
-                datetime.now(timezone.utc).isoformat(),
+                normalized_email,
+                datetime.utcnow().isoformat() + "Z",
             ),
         )
         conn.commit()
 
 
-def get_history(limit: int = 100, verdict: Optional[str] = None) -> List[Dict[str, Any]]:
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        if verdict and verdict.lower() != "all":
-            rows = conn.execute(
-                "SELECT * FROM scans WHERE LOWER(verdict) = LOWER(?) ORDER BY id DESC LIMIT ?",
-                (verdict, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM scans ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+def get_history(
+    limit: int = 100,
+    verdict: Optional[str] = None,
+    user_email: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    # If no user_email is provided, return nothing to protect user privacy
+    if not user_email or not user_email.strip():
+        return []
 
-    return [
-        {
-            "id": r["id"],
-            "url": r["url"],
-            "verdict": r["verdict"],
-            "risk_score": r["risk_score"],
-            "confidence": r["confidence"],
-            "detections": json.loads(r["detections_json"]),
-            "source": r["source"],
-            "created_at": r["created_at"],
-        }
-        for r in rows
-    ]
+    normalized_email = user_email.strip().lower()
+    query = "SELECT * FROM scans WHERE LOWER(user_email) = ?"
+    params: List[Any] = [normalized_email]
+
+    if verdict:
+        query += " AND LOWER(verdict) = ?"
+        params.append(verdict.strip().lower())
+
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+
+    with _get_conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+
+    results: List[Dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["detections"] = json.loads(item.get("detections") or "[]")
+        except Exception:
+            item["detections"] = []
+        results.append(item)
+    return results
 
 
-def clear_history() -> None:
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM scans")
+def clear_history(user_email: Optional[str] = None) -> None:
+    if not user_email or not user_email.strip():
+        return
+    normalized_email = user_email.strip().lower()
+    with _get_conn() as conn:
+        conn.execute("DELETE FROM scans WHERE LOWER(user_email) = ?", (normalized_email,))
         conn.commit()
