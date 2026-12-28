@@ -4,7 +4,11 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from app.heuristics.rules import run_heuristics
 from app.history import clear_history, get_history, init_db, log_scan
+from app.ml.classifier import PhishingMLClassifier
+from app.ml.features import FEATURE_NAMES, extract_features
+from app.preprocessing.url_processor import preprocess_url
 
 app = FastAPI(title="Hybrid Phishing Detection Engine v2", version="2.0.0")
 
@@ -17,8 +21,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize SQLite scan history database on startup
+# Initialize SQLite scan history database and load trained ML model on startup
 init_db()
+_ml_classifier = PhishingMLClassifier()
 
 
 class ScanRequest(BaseModel):
@@ -27,42 +32,132 @@ class ScanRequest(BaseModel):
     user_email: str = "legacy@local"
 
 
-def analyze_url_fallback(url: str) -> Dict[str, Any]:
-    """Lightweight heuristic analyzer used if the ML pipeline isn't wired in yet."""
-    lower = url.lower()
+def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
+    """Rank top 5 contributing features using model importances + normalized feature activity."""
+    importances = {}
+    if _ml_classifier.model is not None and hasattr(_ml_classifier.model, "feature_importances_"):
+        importances = dict(zip(FEATURE_NAMES, _ml_classifier.model.feature_importances_))
+
+    scales = {
+        "url_length": 120.0,
+        "dot_count": 5.0,
+        "hyphen_count": 5.0,
+        "subdomain_count": 3.0,
+        "is_https": 1.0,
+        "is_ip_based": 1.0,
+        "keyword_hits": 3.0,
+        "special_char_count": 10.0,
+        "encoding_depth": 2.0,
+        "host_length": 50.0,
+        "path_length": 60.0,
+        "query_length": 60.0,
+        "digit_count": 15.0,
+        "digit_ratio": 0.35,
+        "url_entropy": 5.0,
+        "host_entropy": 4.5,
+        "has_suspicious_tld": 1.0,
+        "brand_in_subdomain": 1.0,
+    }
+
+    scored = []
+    for name, val in zip(FEATURE_NAMES, feature_values):
+        if name == "is_https":
+            # HTTPS alone is benign; only highlight risk-contributing signals
+            continue
+        imp = float(importances.get(name, 0.05))
+        norm = min(1.0, max(0.0, float(val) / scales.get(name, 10.0)))
+        contribution = norm * (0.4 + imp * 4.0)
+        pct = min(98, max(2, int(round(contribution * 100))))
+        scored.append({"name": name, "pct": pct, "value": round(float(val), 4)})
+
+    scored.sort(key=lambda x: x["pct"], reverse=True)
+    return scored[:5]
+
+
+def analyze_url_hybrid(url: str) -> Dict[str, Any]:
+    """Run URL preprocessing, 18-feature ML model, and heuristic rules with explainable decision."""
+    purl = preprocess_url(url)
+    feature_values = extract_features(purl)
+    heuristic_findings = run_heuristics(purl)
+    ml_pred = _ml_classifier.predict(purl)
+
     detections: List[Dict[str, str]] = []
-    score = 0
+    best_by_group: Dict[str, Any] = {}
+    for f in heuristic_findings:
+        detections.append({"type": f.type, "severity": f.severity, "reason": f.reason})
+        if f.group not in best_by_group or f.weight > best_by_group[f.group].weight:
+            best_by_group[f.group] = f
 
-    brands = ["paypal", "apple", "google", "microsoft", "amazon", "bank", "netflix"]
-    if any(b in lower for b in brands) and lower.count(".") >= 3:
-        detections.append({"type": "brand_in_subdomain", "severity": "high"})
-        score += 40
+    heuristic_score = sum(f.weight for f in best_by_group.values())
+    ml_prob = ml_pred.phishing_probability if ml_pred.available and ml_pred.phishing_probability is not None else 0.0
 
-    if lower.count(".") >= 3:
-        detections.append({"type": "excessive_subdomains", "severity": "low"})
-        score += 14
+    if ml_pred.available:
+        # Weighted hybrid: 65% ML probability + 35% heuristic evidence, boosted when both agree
+        ml_points = ml_prob * 100.0
+        if heuristic_score >= 40 and ml_prob >= 0.65:
+            score = int(round(min(100.0, max(ml_points, 0.6 * ml_points + 0.65 * heuristic_score))))
+        elif heuristic_score == 0 and ml_prob < 0.45:
+            score = int(round(ml_points * 0.45))
+        else:
+            score = int(round(min(100.0, 0.65 * ml_points + 0.55 * heuristic_score)))
 
-    keywords = ["login", "signin", "verify", "account", "secure", "update", "password"]
-    if any(k in lower for k in keywords):
-        detections.append({"type": "suspicious_keywords", "severity": "low"})
-        score += 14
+        if ml_prob >= 0.80:
+            detections.append({
+                "type": "ml_high_phishing_probability",
+                "severity": "high",
+                "reason": f"{ml_pred.model_version} predicted {ml_prob:.1%} phishing probability.",
+            })
+        elif ml_prob >= 0.55:
+            detections.append({
+                "type": "ml_elevated_phishing_probability",
+                "severity": "medium",
+                "reason": f"{ml_pred.model_version} predicted {ml_prob:.1%} phishing probability.",
+            })
+    else:
+        score = min(100, heuristic_score)
 
-    suspicious_tlds = [".xyz", ".top", ".click", ".zip", ".tk", ".ml"]
-    if any(lower.split("/")[2].endswith(t) for t in suspicious_tlds if len(lower.split("/")) > 2):
-        detections.append({"type": "suspicious_tld", "severity": "medium"})
-        score += 20
-
-    score = min(score, 100)
+    score = max(0, min(100, score))
     verdict = "malicious" if score >= 60 else "suspicious" if score >= 30 else "safe"
-    confidence = round(min(0.99, max(0.55, score / 100 + 0.11)), 2) if score > 0 else 0.92
+    confidence = round(
+        max(0.65, min(0.99, abs(ml_prob - 0.5) * 2 * 0.35 + (0.64 if ml_pred.available else 0.45))),
+        2,
+    )
+
+    risk_drivers = _build_risk_drivers(feature_values)
+    top_driver_names = ", ".join(d["name"] for d in risk_drivers[:3])
+
+    if verdict == "malicious":
+        decision = "Block Immediately — High-Risk Phishing URL"
+        reasons = [d["reason"] for d in detections[:3] if d.get("reason")]
+        explanation = (
+            f"Flagged as malicious (risk {score}/100, ML probability {ml_prob:.1%}). "
+            + (" ".join(reasons) if reasons else f"Top risk drivers: {top_driver_names}.")
+        )
+    elif verdict == "suspicious":
+        decision = "Proceed with Caution — Suspicious Signals Detected"
+        reasons = [d["reason"] for d in detections[:2] if d.get("reason")]
+        explanation = (
+            f"Marked suspicious (risk {score}/100, ML probability {ml_prob:.1%}). "
+            + (" ".join(reasons) if reasons else f"Elevated lexical indicators: {top_driver_names}.")
+        )
+    else:
+        decision = "Safe to Visit — Benign URL Structure"
+        explanation = (
+            f"Verified safe (risk {score}/100, ML phishing probability {ml_prob:.1%}) "
+            f"with no high-risk phishing heuristics triggered."
+        )
 
     return {
         "url": url,
         "verdict": verdict,
         "risk_score": score,
         "confidence": confidence,
+        "ml_probability": round(ml_prob, 4),
+        "decision": decision,
+        "explanation": explanation,
+        "risk_drivers": risk_drivers,
         "detections": detections,
-        "model_version": "random_forest_real_v1",
+        "model_version": ml_pred.model_version or "xgboost_real_v2",
     }
 
 
@@ -70,15 +165,16 @@ def analyze_url_fallback(url: str) -> Dict[str, Any]:
 def engine_status():
     return {
         "status": "online",
-        "model_version": "random_forest_real_v1",
-        "features": 18,
+        "model_version": _ml_classifier.model_version or "xgboost_real_v2",
+        "model_loaded": _ml_classifier.model is not None,
+        "features": len(FEATURE_NAMES),
+        "metrics": _ml_classifier.metrics,
     }
 
 
 @app.post("/api/v1/scan")
 def scan_url(payload: ScanRequest):
-    # Replace analyze_url_fallback with your actual ML engine call if you have one
-    result = analyze_url_fallback(payload.url)
+    result = analyze_url_hybrid(payload.url)
     normalized_email = (payload.user_email or "legacy@local").strip().lower()
 
     log_scan(
@@ -87,7 +183,7 @@ def scan_url(payload: ScanRequest):
         risk_score=result.get("risk_score", 0),
         confidence=result.get("confidence"),
         detections=result.get("detections", []),
-        source="extension_or_dashboard",
+        source="ml_hybrid_engine",
         user_email=normalized_email,
     )
     return result
