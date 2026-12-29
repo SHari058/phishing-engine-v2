@@ -1,6 +1,9 @@
+import io
+import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from pypdf import PdfReader
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -257,6 +260,184 @@ def scan_url(
         source="ml_hybrid_engine",
         user_email=owner_email,
     )
+    return result
+
+
+
+
+def _extract_pdf_text_and_links(file_bytes: bytes) -> tuple[str, List[str]]:
+    """Extract readable text and embedded /URI hyperlink annotations from a PDF."""
+    reader = PdfReader(io.BytesIO(file_bytes))
+    chunks: List[str] = []
+    uris: List[str] = []
+    for page in reader.pages:
+        txt = page.extract_text() or ""
+        if txt:
+            chunks.append(txt)
+        annots = page.get("/Annots") or []
+        for annot in annots:
+            try:
+                obj = annot.get_object()
+                action = obj.get("/A")
+                if action and "/URI" in action:
+                    uri = str(action["/URI"]).strip()
+                    if uri:
+                        uris.append(uri)
+            except Exception:
+                continue
+    return "\n".join(chunks), uris
+
+
+def analyze_document_ai(combined_text: str, extra_uris: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Run AI URL + NLP scam-intent analysis on extracted document text and embedded links."""
+    url_matches = re.findall(r"https?://[^\s<>\"')\]]+", combined_text, flags=re.IGNORECASE)
+    raw_urls = [u.rstrip(".,;!?") for u in url_matches] + list(extra_uris or [])
+    unique_urls: List[str] = []
+    seen_u = set()
+    for u in raw_urls:
+        if u and u not in seen_u:
+            seen_u.add(u)
+            unique_urls.append(u)
+
+    email_matches = list(dict.fromkeys(
+        re.findall(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,}", combined_text)
+    ))
+
+    lower = combined_text.lower()
+    red_flags: List[Dict[str, str]] = []
+    flag_score = 0
+
+    if re.search(r"deposit|security deposit|refundable|processing fee|registration fee|training fee|pay \$|wire transfer|gift card|crypto|upi|bank details", lower):
+        red_flags.append({
+            "label": "Upfront Payment / Security Deposit Request",
+            "severity": "high",
+            "detail": "Legitimate employers never ask candidates to pay refundable deposits or processing fees.",
+        })
+        flag_score += 55
+
+    if re.search(r"password|otp|pin|cvv|ssn|aadhaar|pan card|verify your account|confirm your identity|login to claim", lower):
+        red_flags.append({
+            "label": "Credential or Sensitive Identity Harvesting",
+            "severity": "high",
+            "detail": "Document requests sensitive credentials, OTPs, or identity verification.",
+        })
+        flag_score += 40
+
+    if re.search(r"within 24 hours|within 48 hours|urgent|immediately|expires today|act now|account suspended|final notice", lower):
+        red_flags.append({
+            "label": "Artificial Urgency / Pressure Language",
+            "severity": "medium",
+            "detail": "Uses tight deadlines to pressure the reader into acting without verifying.",
+        })
+        flag_score += 25
+
+    if any(re.search(r"@(gmail|yahoo|outlook|hotmail|protonmail)\.", e, re.IGNORECASE) for e in email_matches):
+        red_flags.append({
+            "label": "Recruiter / Sender Using Free Webmail Domain",
+            "severity": "medium",
+            "detail": "Official corporate offers come from verified company domains, not free webmail.",
+        })
+        flag_score += 25
+
+    if re.search(r"congratulations|selected|offer letter|shortlisted|job offer|winner", lower) and (unique_urls or flag_score > 0):
+        red_flags.append({
+            "label": "Unsolicited Offer / Reward Hook with External Action",
+            "severity": "low",
+            "detail": "Combines flattering selection language with external links or payment/data requests.",
+        })
+        flag_score += 15
+
+    scanned_links = [analyze_url_hybrid(u) for u in unique_urls[:20]]
+    max_url_risk = max((s["risk_score"] for s in scanned_links), default=0)
+
+    combined_risk = max(max_url_risk, flag_score)
+    if max_url_risk >= 30 and flag_score >= 25:
+        combined_risk = max(combined_risk, min(100, max_url_risk + 25))
+    combined_risk = min(100, combined_risk)
+
+    verdict = "malicious" if combined_risk >= 60 else "suspicious" if combined_risk >= 30 else "safe"
+
+    if verdict == "malicious":
+        decision = "High Risk — Likely Phishing / Scam Document"
+        flag_names = ", ".join(f["label"] for f in red_flags[:3])
+        ai_explanation = (
+            f"AI Risk Assessment ({combined_risk}/100): This document exhibits strong scam/phishing indicators"
+            + (f" ({flag_names}). " if flag_names else ". ")
+            + (f"Embedded links scored up to {max_url_risk}/100 risk. " if scanned_links else "")
+            + "Do NOT send money, share personal details, or click any links inside this document."
+        )
+    elif verdict == "suspicious":
+        decision = "Caution — Suspicious Document Signals Detected"
+        flag_names = ", ".join(f["label"] for f in red_flags[:2])
+        ai_explanation = (
+            f"AI Risk Assessment ({combined_risk}/100): Suspicious patterns were found"
+            + (f" ({flag_names}). " if flag_names else ". ")
+            + "Verify the sender independently through the company's official website before responding."
+        )
+    else:
+        decision = "Low Risk — No Phishing or Scam Indicators Found"
+        ai_explanation = (
+            f"AI Risk Assessment ({combined_risk}/100): No malicious links or common job-scam red flags "
+            f"were detected in the extracted text."
+        )
+
+    return {
+        "verdict": verdict,
+        "risk_score": combined_risk,
+        "decision": decision,
+        "ai_explanation": ai_explanation,
+        "red_flags": red_flags,
+        "emails": email_matches,
+        "scanned_links": scanned_links,
+        "extracted_text_preview": combined_text[:600],
+    }
+
+
+@app.post("/api/v1/scan-document")
+async def scan_document(
+    text: str = Form(default=""),
+    file: Optional[UploadFile] = File(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    extracted_text = ""
+    extra_uris: List[str] = []
+    filename = None
+
+    if file is not None:
+        filename = file.filename
+        raw_bytes = await file.read()
+        lower_name = (file.filename or "").lower()
+        if lower_name.endswith(".pdf") or file.content_type == "application/pdf":
+            try:
+                extracted_text, extra_uris = _extract_pdf_text_and_links(raw_bytes)
+            except Exception:
+                extracted_text = raw_bytes.decode("utf-8", errors="ignore")
+        else:
+            extracted_text = raw_bytes.decode("utf-8", errors="ignore")
+
+    combined_text = "\n".join(part for part in [extracted_text.strip(), (text or "").strip()] if part)
+    if not combined_text and not extra_uris:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not extract readable text from the file. For image screenshots, please paste the text or link below.",
+        )
+
+    result = analyze_document_ai(combined_text, extra_uris=extra_uris)
+    result["filename"] = filename
+
+    auth_user = get_user_by_token(_extract_bearer(authorization))
+    if auth_user:
+        for link in result["scanned_links"]:
+            log_scan(
+                url=link["url"],
+                verdict=link["verdict"],
+                risk_score=link["risk_score"],
+                confidence=link.get("confidence"),
+                detections=link.get("detections", []),
+                source="document_scanner",
+                user_email=auth_user["email"],
+            )
+
     return result
 
 
