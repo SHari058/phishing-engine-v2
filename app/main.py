@@ -1,11 +1,20 @@
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.heuristics.rules import run_heuristics
-from app.history import clear_history, get_history, init_db, log_scan
+from app.history import (
+    authenticate_user,
+    clear_history,
+    get_history,
+    get_user_by_token,
+    init_db,
+    log_scan,
+    register_user,
+    revoke_token,
+)
 from app.ml.classifier import PhishingMLClassifier
 from app.ml.features import FEATURE_NAMES, extract_features
 from app.preprocessing.url_processor import preprocess_url
@@ -21,7 +30,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize SQLite scan history database and load trained ML model on startup
+# Initialize SQLite database (scans, users, sessions) and load trained ML model on startup
 init_db()
 _ml_classifier = PhishingMLClassifier()
 
@@ -30,6 +39,34 @@ class ScanRequest(BaseModel):
     url: str
     inspect_page: bool = False
     user_email: str = "legacy@local"
+
+
+class RegisterRequest(BaseModel):
+    full_name: str = ""
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+def _extract_bearer(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def _require_user(authorization: Optional[str]) -> Dict[str, str]:
+    token = _extract_bearer(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required. Please log in with valid credentials.")
+    return user
 
 
 def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
@@ -62,7 +99,6 @@ def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
     scored = []
     for name, val in zip(FEATURE_NAMES, feature_values):
         if name == "is_https":
-            # HTTPS alone is benign; only highlight risk-contributing signals
             continue
         imp = float(importances.get(name, 0.05))
         norm = min(1.0, max(0.0, float(val) / scales.get(name, 10.0)))
@@ -92,7 +128,6 @@ def analyze_url_hybrid(url: str) -> Dict[str, Any]:
     ml_prob = ml_pred.phishing_probability if ml_pred.available and ml_pred.phishing_probability is not None else 0.0
 
     if ml_pred.available:
-        # Weighted hybrid: 65% ML probability + 35% heuristic evidence, boosted when both agree
         ml_points = ml_prob * 100.0
         if heuristic_score >= 40 and ml_prob >= 0.65:
             score = int(round(min(100.0, max(ml_points, 0.6 * ml_points + 0.65 * heuristic_score))))
@@ -172,10 +207,46 @@ def engine_status():
     }
 
 
+@app.post("/api/v1/auth/register")
+def auth_register(payload: RegisterRequest):
+    user, token, err = register_user(payload.full_name, payload.email, payload.password)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {"token": token, "user": user}
+
+
+@app.post("/api/v1/auth/login")
+def auth_login(payload: LoginRequest):
+    user, token, err = authenticate_user(payload.email, payload.password)
+    if err:
+        raise HTTPException(status_code=401, detail=err)
+    return {"token": token, "user": user}
+
+
+@app.post("/api/v1/auth/logout")
+def auth_logout(authorization: Optional[str] = Header(default=None)):
+    revoke_token(_extract_bearer(authorization))
+    return {"status": "logged_out"}
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(authorization: Optional[str] = Header(default=None)):
+    user = _require_user(authorization)
+    return {"user": user}
+
+
 @app.post("/api/v1/scan")
-def scan_url(payload: ScanRequest):
+def scan_url(
+    payload: ScanRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     result = analyze_url_hybrid(payload.url)
-    normalized_email = (payload.user_email or "legacy@local").strip().lower()
+    auth_user = get_user_by_token(_extract_bearer(authorization))
+    owner_email = (
+        auth_user["email"]
+        if auth_user
+        else (payload.user_email or "legacy@local").strip().lower()
+    )
 
     log_scan(
         url=payload.url,
@@ -184,7 +255,7 @@ def scan_url(payload: ScanRequest):
         confidence=result.get("confidence"),
         detections=result.get("detections", []),
         source="ml_hybrid_engine",
-        user_email=normalized_email,
+        user_email=owner_email,
     )
     return result
 
@@ -193,14 +264,17 @@ def scan_url(payload: ScanRequest):
 def read_scan_history(
     limit: int = Query(100, ge=1, le=500),
     verdict: Optional[str] = None,
-    user_email: str = Query(..., description="Logged-in user email"),
+    authorization: Optional[str] = Header(default=None),
 ):
-    return {"items": get_history(limit=limit, verdict=verdict, user_email=user_email)}
+    # Strictly scope history to the authenticated user's token
+    user = _require_user(authorization)
+    return {"items": get_history(limit=limit, verdict=verdict, user_email=user["email"])}
 
 
 @app.delete("/api/v1/history")
 def wipe_scan_history(
-    user_email: str = Query(..., description="Logged-in user email"),
+    authorization: Optional[str] = Header(default=None),
 ):
-    clear_history(user_email=user_email)
-    return {"status": "cleared", "user_email": user_email.strip().lower()}
+    user = _require_user(authorization)
+    clear_history(user_email=user["email"])
+    return {"status": "cleared", "user_email": user["email"]}
