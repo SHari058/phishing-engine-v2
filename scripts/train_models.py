@@ -1,6 +1,8 @@
 import csv
+import io
 import os
 import sys
+import zipfile
 import joblib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
@@ -13,28 +15,56 @@ from app.ml.features import FEATURE_NAMES, extract_features
 from app.preprocessing.url_processor import preprocess_url
 
 
-def load_csv_dataset(csv_path: str, max_rows: int = 600_000) -> tuple[list[str], list[int]]:
+def load_combined_datasets(csv_path: str, phiusiil_zip: str, max_rows: int = 1_000_000) -> tuple[list[str], list[int]]:
     seen: set[str] = set()
     urls: list[str] = []
     labels: list[int] = []
-    with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            raw_url = (row.get("url") or row.get("URL") or "").strip()
-            raw_label = str(row.get("label") or row.get("Label") or "").strip().lower()
-            if not raw_url or raw_url in seen:
-                continue
-            if raw_label in {"1", "phishing", "malicious", "bad", "true"}:
-                label = 1
-            elif raw_label in {"0", "legitimate", "benign", "safe", "good", "false"}:
-                label = 0
-            else:
-                continue
-            seen.add(raw_url)
-            urls.append(raw_url)
-            labels.append(label)
-            if len(urls) >= max_rows:
-                break
+
+    # 1. Primary dataset: datasets/phishing_urls.csv (1=phishing, 0=benign)
+    if os.path.exists(csv_path):
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                raw_url = (row.get("url") or row.get("URL") or "").strip()
+                raw_label = str(row.get("label") or row.get("Label") or "").strip().lower()
+                if not raw_url or raw_url in seen:
+                    continue
+                if raw_label in {"1", "phishing", "malicious", "bad", "true"}:
+                    label = 1
+                elif raw_label in {"0", "legitimate", "benign", "safe", "good", "false"}:
+                    label = 0
+                else:
+                    continue
+                seen.add(raw_url)
+                urls.append(raw_url)
+                labels.append(label)
+                if len(urls) >= max_rows:
+                    return urls, labels
+
+    # 2. Secondary dataset: PhiUSIIL UCI Dataset (note: 0=phishing, 1=legitimate -> invert!)
+    if os.path.exists(phiusiil_zip):
+        with zipfile.ZipFile(phiusiil_zip) as z:
+            csv_members = [n for n in z.namelist() if n.endswith(".csv")]
+            if csv_members:
+                with z.open(csv_members[0]) as bf:
+                    reader = csv.DictReader(io.TextIOWrapper(bf, encoding="utf-8", errors="ignore"))
+                    for row in reader:
+                        raw_url = (row.get("URL") or row.get("url") or "").strip()
+                        raw_label = str(row.get("label") or "").strip()
+                        if not raw_url or raw_url in seen:
+                            continue
+                        if raw_label == "0":
+                            label = 1  # phishing
+                        elif raw_label == "1":
+                            label = 0  # legitimate
+                        else:
+                            continue
+                        seen.add(raw_url)
+                        urls.append(raw_url)
+                        labels.append(label)
+                        if len(urls) >= max_rows:
+                            break
+
     return urls, labels
 
 
@@ -56,11 +86,13 @@ def evaluate(name: str, model, X_test: np.ndarray, y_test: np.ndarray) -> dict:
 
 def main() -> None:
     csv_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join("datasets", "phishing_urls.csv")
-    if not os.path.exists(csv_path):
-        print(f"Dataset not found at {csv_path}. Place a CSV with columns: url,label")
+    phiusiil_zip = os.path.expanduser("~/Downloads/phiusiil+phishing+url+dataset.zip")
+
+    urls, labels = load_combined_datasets(csv_path, phiusiil_zip)
+    if not urls:
+        print("No dataset URLs loaded.")
         sys.exit(1)
 
-    urls, labels = load_csv_dataset(csv_path, max_rows=600_000)
     phishing_count = sum(labels)
     benign_count = len(labels) - phishing_count
     print(f"Loaded {len(urls)} unique URLs (phishing={phishing_count}, benign={benign_count})")
@@ -79,7 +111,7 @@ def main() -> None:
     rf_metrics = evaluate("RandomForest", rf, X_test, y_test)
 
     xgb = XGBClassifier(
-        n_estimators=320,
+        n_estimators=360,
         max_depth=8,
         learning_rate=0.08,
         subsample=0.85,
@@ -92,9 +124,9 @@ def main() -> None:
     xgb_metrics = evaluate("XGBoost", xgb, X_test, y_test)
 
     if xgb_metrics["f1"] >= rf_metrics["f1"]:
-        best_name, best_model, best_metrics = "xgboost_real_v2", xgb, xgb_metrics
+        best_name, best_model, best_metrics = "xgboost_real_v3", xgb, xgb_metrics
     else:
-        best_name, best_model, best_metrics = "random_forest_real_v2", rf, rf_metrics
+        best_name, best_model, best_metrics = "random_forest_real_v3", rf, rf_metrics
 
     importances = {
         name: round(float(val), 6)
