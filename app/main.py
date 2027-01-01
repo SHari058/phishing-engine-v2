@@ -113,6 +113,56 @@ def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
     return scored[:5]
 
 
+def _locate_url_risks(purl: Any, detections: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Pinpoint exactly where in the URL (host, subdomain, TLD, path) each risk appears."""
+    locations: List[Dict[str, str]] = []
+    det_types = {d.get("type") for d in detections}
+
+    if purl.is_ip_based or "ip_address_host" in det_types:
+        locations.append({
+            "part": "Host (IPv4 Address)",
+            "value": purl.domain or purl.normalized_url,
+            "severity": "high",
+            "why": "Uses a raw IP address instead of a verified domain name, a common credential-trap tactic.",
+        })
+    if "brand_in_subdomain" in det_types and purl.subdomain:
+        locations.append({
+            "part": "Subdomain",
+            "value": purl.subdomain,
+            "severity": "high",
+            "why": "Impersonates a trusted brand inside the subdomain while the real root domain is unrelated.",
+        })
+    elif "excessive_subdomains" in det_types and purl.subdomain:
+        locations.append({
+            "part": "Subdomain Nesting",
+            "value": purl.subdomain,
+            "severity": "medium",
+            "why": "Deeply nested subdomains are frequently used to disguise the true destination host.",
+        })
+    if "suspicious_tld" in det_types and purl.tld:
+        locations.append({
+            "part": "Top-Level Domain (TLD)",
+            "value": f".{purl.tld}",
+            "severity": "medium",
+            "why": "High-abuse disposable TLD commonly used for short-lived phishing campaigns.",
+        })
+    if "suspicious_keywords" in det_types:
+        locations.append({
+            "part": "URL Path / Query",
+            "value": purl.path or purl.normalized_url,
+            "severity": "medium",
+            "why": "Contains high-risk credential or urgency keywords (e.g., login, verify, account, update).",
+        })
+    if not locations and ("ml_high_phishing_probability" in det_types or "ml_elevated_phishing_probability" in det_types):
+        locations.append({
+            "part": "Overall URL Structure",
+            "value": purl.domain or purl.normalized_url,
+            "severity": "high",
+            "why": "Combined length, character entropy, and structural ratios closely match known phishing URLs.",
+        })
+    return locations
+
+
 def analyze_url_hybrid(url: str) -> Dict[str, Any]:
     """Run URL preprocessing, 18-feature ML model, and heuristic rules with explainable decision."""
     purl = preprocess_url(url)
@@ -185,6 +235,8 @@ def analyze_url_hybrid(url: str) -> Dict[str, Any]:
             f"with no high-risk phishing heuristics triggered."
         )
 
+    risk_locations = _locate_url_risks(purl, detections)
+
     return {
         "url": url,
         "verdict": verdict,
@@ -193,9 +245,10 @@ def analyze_url_hybrid(url: str) -> Dict[str, Any]:
         "ml_probability": round(ml_prob, 4),
         "decision": decision,
         "explanation": explanation,
+        "risk_locations": risk_locations,
         "risk_drivers": risk_drivers,
         "detections": detections,
-        "model_version": ml_pred.model_version or "xgboost_real_v2",
+        "model_version": ml_pred.model_version or "xgboost_real_v3",
     }
 
 
@@ -307,42 +360,65 @@ def analyze_document_ai(combined_text: str, extra_uris: Optional[List[str]] = No
     red_flags: List[Dict[str, str]] = []
     flag_score = 0
 
-    if re.search(r"deposit|security deposit|refundable|processing fee|registration fee|training fee|pay \$|wire transfer|gift card|crypto|upi|bank details", lower):
+    def _snippet(pattern: str) -> str:
+        m = re.search(pattern, combined_text, flags=re.IGNORECASE)
+        if not m:
+            return ""
+        start = max(0, m.start() - 28)
+        end = min(len(combined_text), m.end() + 36)
+        return ("..." if start > 0 else "") + combined_text[start:end].replace("\n", " ").strip() + ("..." if end < len(combined_text) else "")
+
+    p_deposit = r"deposit|security deposit|refundable|processing fee|registration fee|training fee|pay \$|wire transfer|gift card|crypto|upi|bank details"
+    if re.search(p_deposit, lower):
         red_flags.append({
             "label": "Upfront Payment / Security Deposit Request",
             "severity": "high",
+            "location": "Document Body (Payment Clause)",
+            "excerpt": _snippet(p_deposit),
             "detail": "Legitimate employers never ask candidates to pay refundable deposits or processing fees.",
         })
         flag_score += 55
 
-    if re.search(r"password|otp|pin|cvv|ssn|aadhaar|pan card|verify your account|confirm your identity|login to claim", lower):
+    p_cred = r"password|otp|pin|cvv|ssn|aadhaar|pan card|verify your account|confirm your identity|login to claim"
+    if re.search(p_cred, lower):
         red_flags.append({
             "label": "Credential or Sensitive Identity Harvesting",
             "severity": "high",
+            "location": "Document Body (Data Request)",
+            "excerpt": _snippet(p_cred),
             "detail": "Document requests sensitive credentials, OTPs, or identity verification.",
         })
         flag_score += 40
 
-    if re.search(r"within 24 hours|within 48 hours|urgent|immediately|expires today|act now|account suspended|final notice", lower):
+    p_urg = r"within 24 hours|within 48 hours|urgent|immediately|expires today|act now|account suspended|final notice"
+    if re.search(p_urg, lower):
         red_flags.append({
             "label": "Artificial Urgency / Pressure Language",
             "severity": "medium",
+            "location": "Document Body (Deadline / Warning)",
+            "excerpt": _snippet(p_urg),
             "detail": "Uses tight deadlines to pressure the reader into acting without verifying.",
         })
         flag_score += 25
 
-    if any(re.search(r"@(gmail|yahoo|outlook|hotmail|protonmail)\.", e, re.IGNORECASE) for e in email_matches):
+    free_emails = [e for e in email_matches if re.search(r"@(gmail|yahoo|outlook|hotmail|protonmail)\.", e, re.IGNORECASE)]
+    if free_emails:
         red_flags.append({
             "label": "Recruiter / Sender Using Free Webmail Domain",
             "severity": "medium",
+            "location": "Sender / Reply-To Address",
+            "excerpt": ", ".join(free_emails[:3]),
             "detail": "Official corporate offers come from verified company domains, not free webmail.",
         })
         flag_score += 25
 
-    if re.search(r"congratulations|selected|offer letter|shortlisted|job offer|winner", lower) and (unique_urls or flag_score > 0):
+    p_hook = r"congratulations|selected|offer letter|shortlisted|job offer|winner"
+    if re.search(p_hook, lower) and (unique_urls or flag_score > 0):
         red_flags.append({
             "label": "Unsolicited Offer / Reward Hook with External Action",
             "severity": "low",
+            "location": "Document Opening / Header",
+            "excerpt": _snippet(p_hook),
             "detail": "Combines flattering selection language with external links or payment/data requests.",
         })
         flag_score += 15
