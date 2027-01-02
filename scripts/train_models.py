@@ -15,7 +15,7 @@ from app.ml.features import FEATURE_NAMES, extract_features
 from app.preprocessing.url_processor import preprocess_url
 
 
-def load_combined_datasets(csv_path: str, phiusiil_zip: str, max_rows: int = 1_000_000) -> tuple[list[str], list[int]]:
+def load_combined_datasets(csv_path: str, phiusiil_zip: str, max_rows: int = 1_200_000) -> tuple[list[str], list[int]]:
     seen: set[str] = set()
     urls: list[str] = []
     labels: list[int] = []
@@ -62,6 +62,13 @@ def load_combined_datasets(csv_path: str, phiusiil_zip: str, max_rows: int = 1_0
                         seen.add(raw_url)
                         urls.append(raw_url)
                         labels.append(label)
+                        # Teach model that bare benign domains (without www.) are equally benign
+                        if label == 0 and "://www." in raw_url:
+                            bare = raw_url.replace("://www.", "://", 1)
+                            if bare not in seen:
+                                seen.add(bare)
+                                urls.append(bare)
+                                labels.append(0)
                         if len(urls) >= max_rows:
                             break
 
@@ -124,9 +131,9 @@ def main() -> None:
     xgb_metrics = evaluate("XGBoost", xgb, X_test, y_test)
 
     if xgb_metrics["f1"] >= rf_metrics["f1"]:
-        best_name, best_model, best_metrics = "xgboost_real_v3", xgb, xgb_metrics
+        best_name, best_model, best_metrics = "xgboost_real_v4", xgb, xgb_metrics
     else:
-        best_name, best_model, best_metrics = "random_forest_real_v3", rf, rf_metrics
+        best_name, best_model, best_metrics = "random_forest_real_v4", rf, rf_metrics
 
     importances = {
         name: round(float(val), 6)

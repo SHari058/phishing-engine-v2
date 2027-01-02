@@ -72,8 +72,8 @@ def _require_user(authorization: Optional[str]) -> Dict[str, str]:
     return user
 
 
-def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
-    """Rank top 5 contributing features using model importances + normalized feature activity."""
+def _build_risk_drivers(feature_values: List[float], risk_score: int) -> List[Dict[str, Any]]:
+    """Rank top 5 contributing features scaled proportionally to the overall risk score."""
     importances = {}
     if _ml_classifier.model is not None and hasattr(_ml_classifier.model, "feature_importances_"):
         importances = dict(zip(FEATURE_NAMES, _ml_classifier.model.feature_importances_))
@@ -99,14 +99,15 @@ def _build_risk_drivers(feature_values: List[float]) -> List[Dict[str, Any]]:
         "brand_in_subdomain": 1.0,
     }
 
+    risk_factor = max(0.05, min(1.0, risk_score / 100.0))
     scored = []
     for name, val in zip(FEATURE_NAMES, feature_values):
         if name == "is_https":
             continue
         imp = float(importances.get(name, 0.05))
         norm = min(1.0, max(0.0, float(val) / scales.get(name, 10.0)))
-        contribution = norm * (0.4 + imp * 4.0)
-        pct = min(98, max(2, int(round(contribution * 100))))
+        raw_strength = norm * (0.35 + imp * 3.5)
+        pct = min(98, max(1, int(round(raw_strength * risk_factor * 100))))
         scored.append({"name": name, "pct": pct, "value": round(float(val), 4)})
 
     scored.sort(key=lambda x: x["pct"], reverse=True)
@@ -182,10 +183,10 @@ def analyze_url_hybrid(url: str) -> Dict[str, Any]:
 
     if ml_pred.available:
         ml_points = ml_prob * 100.0
-        if heuristic_score >= 40 and ml_prob >= 0.65:
+        if heuristic_score >= 40 and ml_prob >= 0.60:
             score = int(round(min(100.0, max(ml_points, 0.6 * ml_points + 0.65 * heuristic_score))))
-        elif heuristic_score == 0 and ml_prob < 0.45:
-            score = int(round(ml_points * 0.45))
+        elif heuristic_score == 0 and ml_prob < 0.60:
+            score = int(round(ml_points * 0.40))
         else:
             score = int(round(min(100.0, 0.65 * ml_points + 0.55 * heuristic_score)))
 
@@ -207,11 +208,11 @@ def analyze_url_hybrid(url: str) -> Dict[str, Any]:
     score = max(0, min(100, score))
     verdict = "malicious" if score >= 60 else "suspicious" if score >= 30 else "safe"
     confidence = round(
-        max(0.65, min(0.99, abs(ml_prob - 0.5) * 2 * 0.35 + (0.64 if ml_pred.available else 0.45))),
+        min(0.99, max(0.55, 0.55 + abs(ml_prob - 0.5) * 0.88)) if ml_pred.available else 0.60,
         2,
     )
 
-    risk_drivers = _build_risk_drivers(feature_values)
+    risk_drivers = _build_risk_drivers(feature_values, score)
     top_driver_names = ", ".join(d["name"] for d in risk_drivers[:3])
 
     if verdict == "malicious":
